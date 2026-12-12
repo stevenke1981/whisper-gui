@@ -59,10 +59,18 @@ pub fn download_dict(dict_id: &str, dicts_dir: &str) -> anyhow::Result<String> {
         anyhow::bail!("HTTP {} downloading {}", resp.status(), url);
     }
 
-    let mut file = std::fs::File::create(&dest)
-        .with_context(|| format!("Failed to create file: {}", dest))?;
+    let partial = format!("{}.partial", dest);
+    let _ = std::fs::remove_file(&partial);
+
+    let mut file = std::fs::File::create(&partial)
+        .with_context(|| format!("Failed to create file: {}", partial))?;
 
     resp.copy_to(&mut file)?;
+    drop(file);
+
+    std::fs::rename(&partial, &dest)
+        .with_context(|| format!("Failed to rename {} to {}", partial, dest))?;
+
     Ok(dest)
 }
 
@@ -82,6 +90,12 @@ pub fn download_model(model_name: &str, models_dir: &str) -> anyhow::Result<Stri
     std::fs::create_dir_all(models_dir)
         .with_context(|| format!("Failed to create directory: {}", models_dir))?;
 
+    // Atomic download: write to .partial first, then rename
+    let partial_path = format!("{}.partial", dest_path);
+
+    // Clean up any stale .partial from a previous interrupted download
+    let _ = std::fs::remove_file(&partial_path);
+
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(1800))
         .build()?;
@@ -92,13 +106,19 @@ pub fn download_model(model_name: &str, models_dir: &str) -> anyhow::Result<Stri
         .with_context(|| format!("HTTP request failed: {}", url))?;
 
     if !response.status().is_success() {
+        let _ = std::fs::remove_file(&partial_path);
         anyhow::bail!("HTTP {} downloading {}", response.status(), url);
     }
 
-    let mut file = std::fs::File::create(&dest_path)
-        .with_context(|| format!("Failed to create file: {}", dest_path))?;
+    let mut file = std::fs::File::create(&partial_path)
+        .with_context(|| format!("Failed to create file: {}", partial_path))?;
 
     response.copy_to(&mut file)?;
+    drop(file);
+
+    // Atomic rename: .partial → final path
+    std::fs::rename(&partial_path, &dest_path)
+        .with_context(|| format!("Failed to rename {} to {}", partial_path, dest_path))?;
 
     Ok(dest_path)
 }
@@ -153,15 +173,16 @@ impl WhisperEngine {
     }
 
     pub fn backend_label(&self) -> &str {
+        // self.use_gpu reflects the actual backend after the load attempt.
+        // If true and compiled with CUDA/Vulkan → show GPU label.
+        // If false or compiled without GPU support → show CPU.
         if !self.use_gpu {
             return "CPU";
         }
-        // Only report GPU if the crate was actually compiled with a GPU backend.
-        // Without the feature flag whisper-rs silently falls back to CPU regardless
-        // of what use_gpu(true) was called with.
         #[cfg(feature = "cuda")]   { return "CUDA"; }
         #[cfg(feature = "vulkan")] { return "Vulkan"; }
-        #[allow(unreachable_code)]
+        // Compiled with GPU flag but neither feature → should not happen,
+        // but fall through to CPU label.
         "CPU"
     }
 
@@ -173,16 +194,50 @@ impl WhisperEngine {
         &self.model_name
     }
 
-    pub fn load_model(&mut self, model_path: &str, use_gpu: bool) -> anyhow::Result<()> {
+    /// Load model with GPU priority.
+    ///
+    /// If `try_gpu` is true this will:
+    /// 1. Attempt GPU loading first (CUDA / Vulkan depending on compile-time features).
+    /// 2. If GPU fails **or** GPU support was not compiled in, fall back to CPU automatically.
+    ///
+    /// The `self.use_gpu` flag tracks what was actually used after the attempted load.
+    pub fn load_model(&mut self, model_path: &str, try_gpu: bool) -> anyhow::Result<()> {
         let path = std::path::Path::new(model_path);
         if !path.exists() {
             anyhow::bail!("Model file not found: {}", model_path);
         }
 
+        // ── Phase 1: attempt GPU (if requested) ───────────────────────────
+        if try_gpu {
+            let mut ctx_params = WhisperContextParameters::default();
+            ctx_params.use_gpu(true);
+
+            #[cfg(any(feature = "cuda", feature = "vulkan"))]
+            match WhisperContext::new_with_params(model_path, ctx_params) {
+                Ok(ctx) => {
+                    eprintln!("[whisper] GPU load OK");
+                    self.model_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown").to_string();
+                    self.model_path = model_path.to_string();
+                    self.use_gpu = true;
+                    self.ctx = Some(ctx);
+                    return Ok(());
+                }
+                Err(e) => {
+                    eprintln!("[whisper] GPU load failed ({}), falling back to CPU", e);
+                }
+            }
+
+            // If neither cuda nor vulkan is compiled, GPU flag is ignored → fall
+            // through to CPU without printing a redundant error.
+            #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
+            eprintln!("[whisper] GPU not compiled in (add --features cuda or vulkan), using CPU");
+        }
+
+        // ── Phase 2: CPU fallback (always succeeds if the model file is valid) ─
         let mut ctx_params = WhisperContextParameters::default();
-        ctx_params.use_gpu(use_gpu);
+        ctx_params.use_gpu(false);
         let ctx = WhisperContext::new_with_params(model_path, ctx_params)
-            .with_context(|| format!("Failed to load model: {}", model_path))?;
+            .with_context(|| format!("Failed to load model (CPU path): {}", model_path))?;
 
         self.model_name = path
             .file_stem()
@@ -190,7 +245,7 @@ impl WhisperEngine {
             .unwrap_or("unknown")
             .to_string();
         self.model_path = model_path.to_string();
-        self.use_gpu = use_gpu;
+        self.use_gpu = false;
         self.ctx = Some(ctx);
 
         Ok(())
@@ -268,3 +323,122 @@ impl WhisperEngine {
 // SAFETY: WhisperEngine is always accessed through Arc<Mutex<>>, serializing
 // all access. whisper.cpp is safe to move between threads when access is serialized.
 unsafe impl Send for WhisperEngine {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── model_path ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_model_path_default() {
+        let path = model_path("tiny", "models");
+        assert_eq!(path, "models/ggml-tiny.bin");
+    }
+
+    #[test]
+    fn test_model_path_custom_dir() {
+        let path = model_path("base", "/tmp/whisper");
+        assert_eq!(path, "/tmp/whisper/ggml-base.bin");
+    }
+
+    #[test]
+    fn test_model_path_various_names() {
+        assert_eq!(
+            model_path("medium", "my_models"),
+            "my_models/ggml-medium.bin"
+        );
+        assert_eq!(
+            model_path("large-v3", "test/models"),
+            "test/models/ggml-large-v3.bin"
+        );
+    }
+
+    // ── dict_path ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_dict_path_default() {
+        let path = dict_path("en_frequency.txt", "dicts");
+        assert_eq!(path, "dicts/en_frequency.txt");
+    }
+
+    #[test]
+    fn test_dict_path_custom_dir() {
+        let path = dict_path("my_dict.txt", "/data/dictionaries");
+        assert_eq!(path, "/data/dictionaries/my_dict.txt");
+    }
+
+    // ── model_exists / dict_exists ──────────────────────────────────────────
+
+    #[test]
+    fn test_model_exists_true() {
+        let dir = std::env::temp_dir().join("whisper-gui-test-models");
+        let _ = std::fs::create_dir_all(&dir);
+        let model_file = dir.join("ggml-tiny.bin");
+        std::fs::write(&model_file, b"dummy model").expect("write model");
+
+        let dir_str = dir.to_str().expect("utf-8");
+        assert!(model_exists("tiny", dir_str));
+
+        let _ = std::fs::remove_file(&model_file);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn test_model_exists_false() {
+        let dir = std::env::temp_dir().join("whisper-gui-test-models-missing");
+        let _ = std::fs::create_dir_all(&dir);
+        let dir_str = dir.to_str().expect("utf-8");
+        assert!(!model_exists("nonexistent", dir_str));
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn test_dict_exists_true() {
+        let dir = std::env::temp_dir().join("whisper-gui-test-dicts");
+        let _ = std::fs::create_dir_all(&dir);
+        let dict_file = dir.join("test_dict.txt");
+        std::fs::write(&dict_file, b"dummy dict").expect("write dict");
+
+        let dir_str = dir.to_str().expect("utf-8");
+        assert!(dict_exists("test_dict.txt", dir_str));
+
+        let _ = std::fs::remove_file(&dict_file);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn test_dict_exists_false() {
+        let dir = std::env::temp_dir().join("whisper-gui-test-dicts-missing");
+        let _ = std::fs::create_dir_all(&dir);
+        let dir_str = dir.to_str().expect("utf-8");
+        assert!(!dict_exists("missing.txt", dir_str));
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    // ── TranscribeParams::default ──────────────────────────────────────────
+
+    #[test]
+    fn test_transcribe_params_default() {
+        let params = TranscribeParams::default();
+        assert_eq!(params.language, "auto");
+        assert!(params.n_threads.is_none());
+        assert_eq!(params.temperature, 0.0);
+        assert_eq!(params.beam_size, 5);
+        assert_eq!(params.best_of, 5);
+        assert!(!params.no_context);
+        assert!(!params.single_segment);
+        assert!(!params.word_timestamps);
+        assert!(params.initial_prompt.is_empty());
+        assert_eq!(params.max_len, 0);
+    }
+
+    #[test]
+    fn test_transcribe_params_default_consistency() {
+        let a = TranscribeParams::default();
+        let b = TranscribeParams::default();
+        assert_eq!(a.language, b.language);
+        assert_eq!(a.temperature, b.temperature);
+        assert_eq!(a.beam_size, b.beam_size);
+    }
+}

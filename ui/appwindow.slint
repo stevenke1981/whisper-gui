@@ -17,7 +17,7 @@ export struct Settings {
 
 // ── Light / Dark / High-Contrast theme palette ───────────────────────────
 global Theme {
-    in-out property <bool> dark: true;
+    in-out property <bool> dark: false;
     in-out property <bool> hc: false;   // high-contrast
 
     out property <color> bg:         hc ? #000000 : (dark ? #0d1117 : #f6f8fa);
@@ -326,14 +326,14 @@ export component AppWindow inherits Window {
                                     current-value <=> AppState.settings.language;
                                 }
                                 Rectangle { width: 1px; height: 22px; background: Theme.border; }
-                                Rectangle {
+                                if AppState.gpu-usage != "" || AppState.settings.gpu_enabled: Rectangle {
                                     width: 76px; height: 24px;
                                     border-radius: 12px;
                                     background: Theme.hc ? #001a0a : (Theme.dark ? #0d2a0d : #dcfce7);
                                     border-width: 1px;
                                     border-color: Theme.success;
                                     Text {
-                                        text: "⚡ CUDA";
+                                        text: "⚡ " + (AppState.gpu-usage != "" ? AppState.gpu-usage : "GPU");
                                         font-size: 11px;
                                         color: Theme.success;
                                         font-weight: 600;
@@ -682,15 +682,15 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     spacing: 4px;
                                     Text {
-                                        text: AppState.is-zh ? "初始提示詞（Initial Prompt）：" : "Initial Prompt:";
+                                        text: AppState.is-zh ? "初始提示詞 (Initial Prompt):" : "Initial Prompt:";
                                         font-size: 12px;
                                         color: Theme.text-dim;
                                     }
                                     LineEdit {
                                         text <=> AppState.whisper-initial-prompt;
                                         placeholder-text: AppState.is-zh
-                                            ? "例：這是台灣繁體中文會議，討論 Rust、AI 語音辨識…"
-                                            : "e.g. This is a tech meeting about Rust and AI…";
+                                            ? "例: 這是台灣繁體中文會議，討論 Rust、AI 語音辨識..."
+                                            : "e.g. This is a tech meeting about Rust and AI...";
                                     }
                                 }
 
@@ -699,11 +699,11 @@ export component AppWindow inherits Window {
                                     spacing: 10px;
                                     alignment: start;
                                     Text {
-                                        text: AppState.is-zh ? "溫度 Temperature：" : "Temperature:";
+                                        text: AppState.is-zh ? "溫度:" : "Temperature:";
                                         font-size: 13px;
                                         color: Theme.text;
                                         vertical-alignment: center;
-                                        min-width: 140px;
+                                        min-width: 120px;
                                     }
                                     Slider {
                                         horizontal-stretch: 1;
@@ -732,11 +732,11 @@ export component AppWindow inherits Window {
                                     spacing: 10px;
                                     alignment: start;
                                     Text {
-                                        text: AppState.is-zh ? "Beam Size 搜尋寬度：" : "Beam Size:";
+                                        text: AppState.is-zh ? "Beam Size:" : "Beam Size:";
                                         font-size: 13px;
                                         color: Theme.text;
                                         vertical-alignment: center;
-                                        min-width: 140px;
+                                        min-width: 120px;
                                     }
                                     Slider {
                                         horizontal-stretch: 1;
@@ -765,11 +765,11 @@ export component AppWindow inherits Window {
                                     spacing: 10px;
                                     alignment: start;
                                     Text {
-                                        text: AppState.is-zh ? "Best Of 取樣數：" : "Best Of (samples):";
+                                        text: AppState.is-zh ? "Best Of:" : "Best Of:";
                                         font-size: 13px;
                                         color: Theme.text;
                                         vertical-alignment: center;
-                                        min-width: 140px;
+                                        min-width: 120px;
                                     }
                                     Slider {
                                         horizontal-stretch: 1;
@@ -798,11 +798,11 @@ export component AppWindow inherits Window {
                                     spacing: 10px;
                                     alignment: start;
                                     Text {
-                                        text: AppState.is-zh ? "最大段落長度（0=無限）：" : "Max Segment Length (0=∞):";
+                                        text: AppState.is-zh ? "最大段落長度:" : "Max Segment Length:";
                                         font-size: 13px;
                                         color: Theme.text;
                                         vertical-alignment: center;
-                                        min-width: 140px;
+                                        min-width: 120px;
                                     }
                                     Slider {
                                         horizontal-stretch: 1;
@@ -817,9 +817,7 @@ export component AppWindow inherits Window {
                                         border-width: 1px;
                                         border-color: Theme.accent;
                                         Text {
-                                            text: AppState.whisper-max-len < 1.0
-                                                ? "∞"
-                                                : (AppState.whisper-max-len + "");
+                                            text: AppState.whisper-max-len + "";
                                             font-size: 12px; font-weight: 700;
                                             color: Theme.accent;
                                             horizontal-alignment: center;
@@ -833,19 +831,19 @@ export component AppWindow inherits Window {
                                     spacing: 6px;
                                     CheckBox {
                                         text: AppState.is-zh
-                                            ? "不使用前文脈絡（No Context）"
+                                            ? "不使用前文脈絡 (No Context)"
                                             : "No context (ignore previous segment context)";
                                         checked <=> AppState.whisper-no-context;
                                     }
                                     CheckBox {
                                         text: AppState.is-zh
-                                            ? "強制單段落輸出（Single Segment）"
+                                            ? "強制單段落輸出 (Single Segment)"
                                             : "Single segment output";
                                         checked <=> AppState.whisper-single-segment;
                                     }
                                     CheckBox {
                                         text: AppState.is-zh
-                                            ? "啟用逐字時間戳（Word Timestamps）"
+                                            ? "啟用逐字時間戳 (Word Timestamps)"
                                             : "Enable word-level timestamps";
                                         checked <=> AppState.whisper-word-timestamps;
                                     }
@@ -853,8 +851,8 @@ export component AppWindow inherits Window {
 
                                 Text {
                                     text: AppState.is-zh
-                                        ? "Beam Size ≥ 2 時使用 BeamSearch（準確但較慢）；溫度 0.0 最具確定性；初始提示詞可顯著提升領域詞彙與人名準確度。"
-                                        : "Beam Size ≥ 2 uses BeamSearch (accurate, slower). Temperature 0.0 is most deterministic. Initial prompt greatly boosts domain/proper noun accuracy.";
+                                        ? "Beam Size >= 2 時使用 BeamSearch (準確但較慢)；溫度 0.0 最具確定性；初始提示詞可顯著提升領域詞彙與人名準確度。"
+                                        : "Beam Size >= 2 uses BeamSearch (accurate, slower). Temperature 0.0 is most deterministic. Initial prompt greatly boosts domain/proper noun accuracy.";
                                     font-size: 11px;
                                     color: Theme.text-dim;
                                     wrap: word-wrap;
@@ -918,12 +916,12 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
-                                if AppState.settings.languagetool_enabled: Text {
+                                Text {
                                     text: AppState.is-zh
-                                        ? "⚠ 需要網路連線，預設使用 api.languagetool.org 公開服務。本地伺服器請設定環境變數 LANGUAGETOOL_HOSTNAME / LANGUAGETOOL_PORT。"
-                                        : "⚠ Requires internet. Defaults to api.languagetool.org. For a local server set env vars LANGUAGETOOL_HOSTNAME / LANGUAGETOOL_PORT.";
+                                        ? "⚠ 需要網路連線，轉錄文字會被傳送到外部伺服器（api.languagetool.org）。啟用此功能會將文字送出應用程式，違反完全離線隱私承諾。建議改為使用本地 LanguageTool 伺服器。"
+                                        : "⚠ Requires internet. Transcribed text will be sent to a third-party server (api.languagetool.org). This breaks the offline/privacy promise. Consider a local LanguageTool server instead.";
                                     font-size: 12px;
-                                    color: Theme.text-dim;
+                                    color: AppState.settings.languagetool_enabled ? Theme.warning : Theme.text-dim;
                                     wrap: word-wrap;
                                 }
                             }

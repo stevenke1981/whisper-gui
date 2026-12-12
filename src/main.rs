@@ -1,7 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod audio_decode;
 mod commands;
 mod config;
+mod config_sync;
 mod audio;
 mod correction;
 mod hotkeys;
@@ -46,7 +48,7 @@ fn run() -> anyhow::Result<()> {
 
     let ui = AppWindow::new()?;
 
-    sync_config_to_ui(&ui, &config.borrow());
+    config_sync::apply_config_to_ui(&ui, &config.borrow());
 
     commands::setup_commands(&ui, engine, recorder, config, target_hwnd.clone());
 
@@ -64,48 +66,15 @@ fn run() -> anyhow::Result<()> {
     );
 
     // Global hotkeys (kept alive until window closes)
-    let (_hk_manager, _hk_timer) = hotkeys::setup(ui.as_weak(), target_hwnd);
+    if let Some((manager, timer)) = hotkeys::setup(ui.as_weak(), target_hwnd.clone()) {
+        let _hk_manager = manager; // kept alive by this binding
+        let _hk_timer = timer;
+    } else {
+        eprintln!("[main] Hotkey system unavailable — running without hotkeys");
+    }
 
     ui.run()?;
     Ok(())
 }
 
-fn sync_config_to_ui(ui: &AppWindow, config: &config::AppConfig) {
-    let state = ui.global::<AppState>();
-    let mut settings = state.get_settings();
-    settings.model_path = config.model_path.clone().into();
-    settings.language = config.language.clone().into();
-    settings.send_mode = config.send_mode_str().to_string().into();
-    settings.http_url = config.http_url.clone().into();
-    settings.gpu_enabled = true; // always force CUDA
-    settings.hotkey = config.hotkey.clone().into();
-    settings.output_dir = config.output_dir.clone().into();
-    settings.hotkey_toggle_enabled = config.hotkey_toggle_enabled;
-    settings.hotkey_ptt_enabled = config.hotkey_ptt_enabled;
-    settings.correction_enabled = config.correction_enabled;
-    settings.gain_enabled = config.gain_enabled;
-    settings.languagetool_enabled = config.languagetool_enabled;
-    state.set_settings(settings);
-    state.set_gain_level(config.gain_level);
-    state.set_opencc_mode(config.opencc_mode.clone().into());
-    // Refresh dict / model existence badges on startup
-    state.set_dict_en_exists(whisper::dict_exists("en_frequency.txt", "dicts"));
-    state.set_current_model(extract_model_name(&config.model_path).into());
-    state.set_current_language(config.language.clone().into());
-    // Whisper engine params
-    state.set_whisper_temperature(config.temperature);
-    state.set_whisper_beam_size(config.beam_size as f32);
-    state.set_whisper_best_of(config.best_of as f32);
-    state.set_whisper_no_context(config.no_context);
-    state.set_whisper_single_segment(config.single_segment);
-    state.set_whisper_word_timestamps(config.word_timestamps);
-    state.set_whisper_initial_prompt(config.initial_prompt.clone().into());
-    state.set_whisper_max_len(config.max_len as f32);
-}
 
-fn extract_model_name(path: &str) -> &str {
-    std::path::Path::new(path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("tiny")
-}

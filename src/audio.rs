@@ -5,6 +5,10 @@ use std::sync::{Arc, Mutex};
 
 const SAMPLE_RATE: u32 = 16000;
 const CHANNELS: u16 = 1;
+/// Max recording duration in seconds (~10 minutes).
+const MAX_RECORDING_SECS: u64 = 600;
+/// Maximum sample count before we start dropping samples to prevent OOM.
+const MAX_RECORDING_SAMPLES: usize = (SAMPLE_RATE as usize) * (MAX_RECORDING_SECS as usize);
 
 pub struct AudioRecorder {
     stream: Option<cpal::Stream>,
@@ -41,7 +45,10 @@ impl AudioRecorder {
             &config,
             move |data: &[f32], _: &cpal::InputCallbackInfo| {
                 if let Ok(mut buf) = buffer.lock() {
-                    buf.extend_from_slice(data);
+                    // Silently drop data if we exceed max recording length (OOM protection)
+                    if buf.len() < MAX_RECORDING_SAMPLES {
+                        buf.extend_from_slice(data);
+                    }
                 }
             },
             err_fn,
@@ -50,14 +57,21 @@ impl AudioRecorder {
 
         stream.play()?;
         self.stream = Some(stream);
-        self.buffer.lock().unwrap().clear();
+        self.buffer.lock().unwrap_or_else(|e| e.into_inner()).clear();
 
         Ok(())
     }
 
     pub fn stop_recording(&mut self) -> Vec<f32> {
         self.stream = None;
-        self.buffer.lock().unwrap().clone()
+        let mut buf = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        // Use take() to move the Vec out (zero-copy) and replace with empty Vec
+        let mut data = std::mem::take(&mut *buf);
+        // Cap at max recording duration to prevent OOM from runaway recordings
+        if data.len() > MAX_RECORDING_SAMPLES {
+            data.truncate(MAX_RECORDING_SAMPLES);
+        }
+        data
     }
 
     pub fn is_recording(&self) -> bool {
@@ -112,4 +126,79 @@ pub fn save_wav(samples: &[f32], out_dir: &str) -> anyhow::Result<String> {
     }
 
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_gain_identity() {
+        // gain of 1.0 returns original values unchanged
+        let input = vec![0.5, -0.3, 0.0, 0.8, -0.9];
+        let output = apply_gain(input.clone(), 1.0);
+        assert_eq!(output, input);
+    }
+
+    #[test]
+    fn test_apply_gain_multiplication() {
+        let input = vec![0.5, -0.3, 0.2];
+        let output = apply_gain(input, 2.0);
+        assert_eq!(output, vec![1.0, -0.6, 0.4]);
+    }
+
+    #[test]
+    fn test_apply_gain_clamp_positive() {
+        // Values above 1.0 after gain get clamped to 1.0
+        let input = vec![0.6, 0.9, 1.0];
+        let output = apply_gain(input, 2.0);
+        assert_eq!(output, vec![1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn test_apply_gain_clamp_negative() {
+        // Values below -1.0 after gain get clamped to -1.0
+        let input = vec![-0.6, -0.9, -1.0];
+        let output = apply_gain(input, 2.0);
+        assert_eq!(output, vec![-1.0, -1.0, -1.0]);
+    }
+
+    #[test]
+    fn test_apply_gain_boundary_values() {
+        // Values exactly at ±0.5 should double to ±1.0 without clamping
+        let output = apply_gain(vec![0.5, -0.5], 2.0);
+        assert_eq!(output, vec![1.0, -1.0]);
+    }
+
+    #[test]
+    fn test_apply_gain_zero_gain() {
+        // All values become 0.0 with gain=0
+        let output = apply_gain(vec![0.5, -0.3, 0.0], 0.0);
+        assert_eq!(output, vec![0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn test_apply_gain_negative_gain_flips_polarity() {
+        let output = apply_gain(vec![0.5, -0.3], -1.0);
+        assert_eq!(output, vec![-0.5, 0.3]);
+    }
+
+    #[test]
+    fn test_apply_gain_empty() {
+        assert!(apply_gain(vec![], 2.0).is_empty());
+    }
+
+    #[test]
+    fn test_apply_gain_fractional_gain() {
+        let output = apply_gain(vec![0.8, -0.8], 0.5);
+        assert_eq!(output, vec![0.4, -0.4]);
+    }
+
+    #[test]
+    fn test_apply_gain_no_clamp_needed() {
+        // Values that stay within [-1, 1] after gain (use exact f32 values)
+        let output = apply_gain(vec![0.2, -0.25, 0.1], 1.5);
+        // 0.2*1.5=0.3, -0.25*1.5=-0.375, 0.1*1.5=0.15 — all exact in f32
+        assert_eq!(output, vec![0.3, -0.375, 0.15]);
+    }
 }

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 // ── Public types ─────────────────────────────────────────────────────────────
 
@@ -76,18 +76,30 @@ const DICT_CANDIDATES: &[&str] = &[
     "frequency_dictionary_en_82_765.txt",
 ];
 
+/// Returns a reference to a lazily-loaded global SymSpell instance.
+/// The ~30 MB dictionary is loaded exactly once and reused for all corrections.
+fn cached_symspell() -> anyhow::Result<&'static symspell::SymSpell<symspell::AsciiStringStrategy>> {
+    use symspell::{AsciiStringStrategy, SymSpell};
+    static SS: OnceLock<anyhow::Result<SymSpell<AsciiStringStrategy>>> = OnceLock::new();
+    SS.get_or_init(|| {
+        let dict_path = DICT_CANDIDATES
+            .iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .ok_or_else(|| anyhow::anyhow!(
+                "SymSpell: no dictionary found. Add en_frequency.txt to dicts/ to enable spell check."
+            ))?;
+        let mut ss: SymSpell<AsciiStringStrategy> = SymSpell::default();
+        ss.load_dictionary(dict_path, 0, 1, " ");
+        Ok(ss)
+    })
+    .as_ref()
+    .map_err(|e| anyhow::anyhow!("{}", e))
+}
+
 fn run_symspell(text: &str) -> anyhow::Result<(String, usize)> {
-    use symspell::{AsciiStringStrategy, SymSpell, Verbosity};
+    use symspell::Verbosity;
 
-    let dict_path = DICT_CANDIDATES
-        .iter()
-        .find(|p| std::path::Path::new(p).exists())
-        .ok_or_else(|| anyhow::anyhow!(
-            "SymSpell: no dictionary found. Add en_frequency.txt to dicts/ to enable spell check."
-        ))?;
-
-    let mut ss: SymSpell<AsciiStringStrategy> = SymSpell::default();
-    ss.load_dictionary(dict_path, 0, 1, " ");
+    let ss = cached_symspell()?;
 
     let mut fixes = 0usize;
     let result = text
@@ -114,12 +126,17 @@ fn run_symspell(text: &str) -> anyhow::Result<(String, usize)> {
 
 // ── Harper ───────────────────────────────────────────────────────────────────
 
+fn cached_harper_dict() -> &'static Arc<harper_core::spell::FstDictionary> {
+    use harper_core::spell::FstDictionary;
+    static DICT: OnceLock<Arc<FstDictionary>> = OnceLock::new();
+    DICT.get_or_init(|| FstDictionary::curated())
+}
+
 fn run_harper(text: &str) -> anyhow::Result<usize> {
     use harper_core::linting::{LintGroup, Linter};
-    use harper_core::spell::FstDictionary;
     use harper_core::{Dialect, Document};
 
-    let dict: Arc<FstDictionary> = FstDictionary::curated();
+    let dict = cached_harper_dict().clone();
     let doc = Document::new_plain_english(text, &dict);
     let mut linter = LintGroup::new_curated(dict.clone(), Dialect::American);
     let lints = linter.lint(&doc);
@@ -149,18 +166,134 @@ fn map_lt_language(lang: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── CorrectionResult::log_line ──────────────────────────────────────────
+
+    #[test]
+    fn test_log_line_zh_no_fixes() {
+        let r = CorrectionResult { text: s("測試"), spell_fixes: 0, grammar_hints: 0, lt_fixes: 0 };
+        assert_eq!(r.log_line(true), "校正完成：無需修改");
+    }
+
+    #[test]
+    fn test_log_line_zh_spell_only() {
+        let r = CorrectionResult { text: s("修正"), spell_fixes: 1, grammar_hints: 0, lt_fixes: 0 };
+        assert_eq!(r.log_line(true), "校正完成 — SymSpell:1 LT:0 Harper提示:0");
+    }
+
+    #[test]
+    fn test_log_line_zh_all_categories() {
+        let r = CorrectionResult { text: s("結果"), spell_fixes: 2, grammar_hints: 1, lt_fixes: 3 };
+        assert_eq!(r.log_line(true), "校正完成 — SymSpell:2 LT:3 Harper提示:1");
+    }
+
+    #[test]
+    fn test_log_line_zh_grammar_only() {
+        let r = CorrectionResult { text: s("結果"), spell_fixes: 0, grammar_hints: 1, lt_fixes: 0 };
+        assert_eq!(r.log_line(true), "校正完成 — SymSpell:0 LT:0 Harper提示:1");
+    }
+
+    #[test]
+    fn test_log_line_en_no_fixes() {
+        let r = CorrectionResult { text: s("test"), spell_fixes: 0, grammar_hints: 0, lt_fixes: 0 };
+        assert_eq!(r.log_line(false), "Correction done: nothing to fix");
+    }
+
+    #[test]
+    fn test_log_line_en_with_fixes() {
+        let r = CorrectionResult { text: s("corrected"), spell_fixes: 1, grammar_hints: 2, lt_fixes: 3 };
+        assert_eq!(r.log_line(false), "Corrected — SymSpell:1 LT:3 Harper hints:2");
+    }
+
+    #[test]
+    fn test_log_line_en_spell_only() {
+        let r = CorrectionResult { text: s("corrected"), spell_fixes: 3, grammar_hints: 0, lt_fixes: 0 };
+        assert_eq!(r.log_line(false), "Corrected — SymSpell:3 LT:0 Harper hints:0");
+    }
+
+    #[test]
+    fn test_log_line_en_grammar_only() {
+        let r = CorrectionResult { text: s("text"), spell_fixes: 0, grammar_hints: 2, lt_fixes: 0 };
+        assert_eq!(r.log_line(false), "Corrected — SymSpell:0 LT:0 Harper hints:2");
+    }
+
+    #[test]
+    fn test_log_line_en_lt_only() {
+        let r = CorrectionResult { text: s("text"), spell_fixes: 0, grammar_hints: 0, lt_fixes: 5 };
+        assert_eq!(r.log_line(false), "Corrected — SymSpell:0 LT:5 Harper hints:0");
+    }
+
+    #[test]
+    fn test_log_line_total_zero_but_hints_nonzero() {
+        // zh with grammar only — total is 0 but hints is 1 → detailed format
+        let r = CorrectionResult { text: s("text"), spell_fixes: 0, grammar_hints: 1, lt_fixes: 0 };
+        assert_eq!(r.log_line(true), "校正完成 — SymSpell:0 LT:0 Harper提示:1");
+    }
+
+    // ── map_lt_language ─────────────────────────────────────────────────────
+
+    #[test]
+    fn test_map_lt_language_known() {
+        assert_eq!(map_lt_language("zh"), "zh-TW");
+        assert_eq!(map_lt_language("en"), "en-US");
+        assert_eq!(map_lt_language("ja"), "ja-JP");
+        assert_eq!(map_lt_language("de"), "de-DE");
+        assert_eq!(map_lt_language("fr"), "fr-FR");
+        assert_eq!(map_lt_language("es"), "es-ES");
+        assert_eq!(map_lt_language("pt"), "pt-BR");
+        assert_eq!(map_lt_language("ru"), "ru-RU");
+        assert_eq!(map_lt_language("it"), "it-IT");
+        assert_eq!(map_lt_language("nl"), "nl-NL");
+        assert_eq!(map_lt_language("pl"), "pl-PL");
+        assert_eq!(map_lt_language("ar"), "ar");
+        assert_eq!(map_lt_language("ko"), "ko");
+        assert_eq!(map_lt_language("tr"), "tr");
+        assert_eq!(map_lt_language("vi"), "vi");
+    }
+
+    #[test]
+    fn test_map_lt_language_unknown_fallback() {
+        assert_eq!(map_lt_language("unknown"), "auto");
+        assert_eq!(map_lt_language(""), "auto");
+        assert_eq!(map_lt_language("xx"), "auto");
+        assert_eq!(map_lt_language("zh-CN"), "auto");
+    }
+
+    #[test]
+    fn test_map_lt_language_case_sensitive() {
+        // Function uses exact match — uppercase should fall through
+        assert_eq!(map_lt_language("ZH"), "auto");
+        assert_eq!(map_lt_language("EN"), "auto");
+        assert_eq!(map_lt_language("De"), "auto");
+    }
+
+    /// Helper to create a String from a &str.
+    fn s(text: &str) -> String {
+        text.to_string()
+    }
+}
+
+/// Shared single-threaded tokio runtime, lazily initialized once.
+fn shared_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("Failed to create shared tokio runtime")
+    })
+}
+
 fn run_languagetool(text: &str, language: &str) -> anyhow::Result<(String, usize)> {
     use languagetool_rust::api::check::Request;
     use languagetool_rust::api::server::ServerClient;
 
     let lt_lang = map_lt_language(language);
 
-    // Create a single-thread tokio runtime — background thread has no runtime.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-
-    let response = rt.block_on(async {
+    let response = shared_runtime().block_on(async {
         let client = ServerClient::from_env_or_default();
         let mut req = Request::default();
         req.language = lt_lang.to_string();
